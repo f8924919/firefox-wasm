@@ -19,8 +19,10 @@ chrome-demo を自前サーバーでホストするための Docker + Cloudflare
   ダウンロードしたファイルを OPFS 経由で手元のブラウザのダウンロードとして
   受け取れる(`download-bridge.js`。保存先をディスクバックの OPFS に向けるため、
   大容量ファイルでタブがメモリ不足になる問題も同時に回避)
-- **ソースからのフルビルド** (`Dockerfile.source`) — Gecko を WASM にコンパイルする場合用
-  (RAM 32GB・ディスク空き 60GB 以上推奨、12 コアで 25〜50 分)
+- **ソースからのフルビルド** (`Dockerfile.source`) — Gecko を WASM にコンパイルする場合用。
+  ツールチェーン層分離・`sccache` + BuildKit キャッシュマウント・`wasm-opt` / `zstd` の
+  最適化制御・成果物エクスポート (`--target artifacts`) に対応し、ランタイムは軽量
+  `Dockerfile` と同じ `server.mjs` (ポート 8080 / 日本語フォント / 後付けシム 3 点) に統一
 
 ## 通信経路
 
@@ -53,8 +55,51 @@ docker compose up -d --build
 TLS は Cloudflare が終端します。ページが https で配信されれば、demo 側は自動的に
 `wss://<ホスト>/wisp/` に接続します。
 
-新しいリリースに更新する場合は `docker-compose.yml` の `CHROME_DEMO_URL`
-(および `Dockerfile` の `RELEASE_TAG`)をリリースタグに合わせてください。
+新しいリリースに更新する場合は `docker-compose.yml` の `args` (または `Dockerfile` の
+`RELEASE_TAG` / `RELEASE_BASE_URL`) をリリースタグに合わせてください。
+
+## ソースからのビルド (`Dockerfile.source`)
+
+BuildKit (`DOCKER_BUILDKIT=1`) を有効にして実行します。2 回目以降はツールチェーン層と
+`sccache` / Cargo / pnpm のキャッシュマウントが効くため、小変更時の再ビルドが大幅に短縮されます。
+
+```bash
+# 通常ビルド (デフォルトは wasm-opt `-all -O2` 1 周 + マルチスレッド zstd + sccache)
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.source -t firefox-wasm:source .
+
+# 検証用の最速・省メモリビルド (wasm-opt スキップ)
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.source \
+  --build-arg NO_WASM_OPT=1 -t firefox-wasm:dev .
+
+# 上流 CI 相当の最大最適化ビルド (RAM 32GB+ 推奨)
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.source \
+  --build-arg GECKO_WASMOPT_FLAGS="-all -O4 -O3" -t firefox-wasm:maxopt .
+
+# 別フォークの Gecko (例: ESR 追従ブランチ) を試す場合
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.source \
+  --build-arg FIREFOX_URL=https://github.com/<owner>/<repo>.git \
+  --build-arg FIREFOX_REF=<branch-or-sha> -t firefox-wasm:custom .
+```
+
+### ビルドと配信の分離 (ツールチェーン共有・成果物エクスポート・リモートキャッシュ)
+
+- **ツールチェーン層の事前ビルド**: `--target toolchain` で LLVM / Rust / emsdk / sccache 入り
+  ベースイメージだけを先に構築・キャッシュできます
+- **リリース互換 tarball の取り出し**: 高スペック機や一時 VM でビルドし、成果物だけを
+  GitHub Releases 等へ置いて運用サーバー側は軽量 `Dockerfile` で配信できます
+  ```bash
+  DOCKER_BUILDKIT=1 docker build -f Dockerfile.source \
+    --target artifacts --output type=local,dest=./out \
+    --build-arg ARTIFACT_TAG=v0.0.1-custom .
+  # -> ./out/gecko.js-v0.0.1-custom.tar.gz, ./out/chrome-demo-v0.0.1-custom.tar.gz
+  ```
+- **リモート `sccache` (Cloudflare R2 / S3 等)**: 接続・認証用の環境変数ファイルを用意し、
+  BuildKit secret として渡すとイメージ層に秘密情報を残さずクラウドキャッシュを共有できます
+  ```bash
+  DOCKER_BUILDKIT=1 docker build -f Dockerfile.source \
+    --secret id=sccache_env,src=.sccache.env -t firefox-wasm:source .
+  ```
+  (`.sccache.env` 例: `SCCACHE_BUCKET=...`, `SCCACHE_ENDPOINT=https://<account>.r2.cloudflarestorage.com`, `SCCACHE_REGION=auto`, `AWS_ACCESS_KEY_ID=...`, `AWS_SECRET_ACCESS_KEY=...`)
 
 ## セキュリティ上の注意
 

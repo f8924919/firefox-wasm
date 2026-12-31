@@ -1,34 +1,56 @@
 # syntax=docker/dockerfile:1
 # =============================================================================
-# HeyPuter/firefox-wasm — Gecko (Firefox エンジン) を WebAssembly にビルドし、
-# chrome-demo (フル Firefox UI) を Vite サーバーで配信するイメージ。
+# HeyPuter/firefox-wasm — Gecko (Firefox エンジン) をソースから WebAssembly に
+# ビルドし、chrome-demo の静的ビルドを server.mjs (COOP/COEP + WISP) で配信する。
+#
+# 軽量 Dockerfile と同じ runtime (ポート 8080 / server.mjs / 日本語フォント /
+# 後付け JS シム 3 点) を出力するため、docker-compose.yml の dockerfile を
+# 差し替えるだけでそのまま運用できる。
+#
+# ビルド高速化・コスト削減のポイント (BuildKit 必須: DOCKER_BUILDKIT=1):
+#   1. toolchain ステージ分離 — Ubuntu / LLVM / Node / Rust / sccache / emsdk を
+#      独立ステージにし、ソース更新時もツールチェーン層を完全に再利用する。
+#      `--target toolchain` で事前ビルドしてレジストリへ push しておくことも可能。
+#   2. sccache + BuildKit キャッシュマウント — C++/Rust のコンパイル結果、Cargo
+#      レジストリ、pnpm ストアをキャッシュし、小変更時の再ビルドを大幅に短縮する。
+#      リモートキャッシュ (Cloudflare R2 / S3 等) を使う場合は
+#      `--secret id=sccache_env,src=.sccache.env` で認証・接続変数を渡せる。
+#   3. wasm-opt / zstd 最適化の制御 — デフォルトの wasm-opt を `-all -O2` (1 周) に
+#      抑えて RAM ピークと時間を削減し、zstd はマルチスレッド圧縮を有効化する。
+#      - 上流 CI と同じ最大最適化: `--build-arg GECKO_WASMOPT_FLAGS="-all -O4 -O3"`
+#      - 検証用の最速ビルド:       `--build-arg NO_WASM_OPT=1`
+#   4. 成果物エクスポート (`--target artifacts`) — GitHub Releases 互換の
+#      gecko.js-*.tar.gz / chrome-demo-*.tar.gz を取り出して軽量 Dockerfile から
+#      再利用できる (通常ビルド時は BuildKit が自動でスキップする)。
 #
 # !!! 重量級ビルドの注意 !!!
-#   - objdir だけで ~26GB。ビルド中はディスク空き ~60GB 以上を推奨。
-#   - 12 コアで 25〜50 分、4 vCPU だと 2〜4 時間かかる (CI 実測値)。
-#   - RELEASE ビルドの最終 wasm-opt で RAM が大きくスパイクする。
-#     RAM 32GB 以上推奨。OOM で落ちる場合はホストに swap を足すか、
-#     `--build-arg GECKO_RELEASE=` (空 = デバッグビルド) を指定する。
+#   - objdir だけで ~26GB。初回ビルド時はディスク空き ~60GB 以上を推奨。
+#   - 初回フルビルドは 12 コアで 25〜50 分、4 vCPU だと 2〜4 時間 (CI 実測値)。
+#     2 回目以降は sccache ヒットにより大幅に短縮される。
+#   - RELEASE ビルドの最終 wasm-opt で RAM が大きくスパイクする (16〜32GB+ 推奨)。
+#     OOM で落ちる場合はホストに swap を足すか、`--build-arg NO_WASM_OPT=1`
+#     または `--build-arg GECKO_RELEASE=` (空 = デバッグビルド) を指定する。
 # =============================================================================
 
 # ---------------------------------------------------------------------------
-# Stage 1: builder — Gecko エンジン + gecko.js + chrome-demo アセットをビルド
+# Stage 1: toolchain — ビルドツールチェーン一式 (独立してキャッシュ・共有可能)
 # ---------------------------------------------------------------------------
-FROM ubuntu:24.04 AS builder
+FROM ubuntu:24.04 AS toolchain
 
-ARG REPO_URL=https://github.com/HeyPuter/firefox-wasm.git
-ARG REPO_REF=master
-# "1" で最適化ビルド (-O3 + wasm-opt, wasm は zstd 圧縮)。空文字でデバッグビルド。
-ARG GECKO_RELEASE=1
+ARG TARGETARCH
 ARG RUST_VERSION=1.95.0
 ARG PNPM_VERSION=9.12.0
 # bindgen 用 libclang。emscripten 6.0.1 の libc++ ヘッダ (LLVM 23 世代) を
 # パースするため clang >= 19 が必要。Ubuntu 標準の 18 では足りない。
 ARG LLVM_VERSION=21
+ARG EMSDK_VERSION=6.0.1
+# Mozilla sccache (C/C++/emcc + Rust のビルドキャッシュ、R2/S3 リモート対応)
+ARG SCCACHE_VERSION=0.23.0
 
 ENV DEBIAN_FRONTEND=noninteractive \
     MACH_NO_TERMINAL_FOOTER=1 \
-    MOZBUILD_STATE_PATH=/root/.mozbuild
+    MOZBUILD_STATE_PATH=/root/.mozbuild \
+    EMSDK=/opt/emsdk
 
 # ホストツールチェーン + Gecko ビルドの雑多な依存
 # (clang/llvm-dev は mozconfig の HOST_CC/HOST_CXX 用。libpulse-dev は README 記載の必須依存)
@@ -64,64 +86,176 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         --target wasm32-unknown-emscripten
 ENV PATH=/root/.cargo/bin:$PATH
 
-WORKDIR /build
-RUN git clone --depth 1 --branch ${REPO_REF} ${REPO_URL} .
+# sccache を /usr/bin/sccache へ配置する。
+# NOTE: 上流の gecko.js/relink-engine-r.sh が `sed 's#^/usr/bin/sccache ##'` で
+# リンクコマンドから sccache を除去するため、必ず /usr/bin/sccache に置くこと。
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
+        amd64) SCCACHE_ARCH="x86_64-unknown-linux-musl" ;; \
+        arm64) SCCACHE_ARCH="aarch64-unknown-linux-musl" ;; \
+        *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-${SCCACHE_ARCH}.tar.gz" \
+        -o /tmp/sccache.tar.gz \
+    && tar -xzf /tmp/sccache.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/sccache-v${SCCACHE_VERSION}-${SCCACHE_ARCH}/sccache" /usr/bin/sccache \
+    && rm -rf /tmp/sccache.tar.gz "/tmp/sccache-v${SCCACHE_VERSION}-${SCCACHE_ARCH}" \
+    && /usr/bin/sccache --version
 
-# ビルド本体。
-#   - emsdk 6.0.1 は Makefile の `emsdk` ターゲットがリポジトリ内に自動で
-#     clone / install / activate + WISP ソケットパッチ適用まで行う。
-#   - `make libxul` = pinned Gecko fork の shallow clone → mach build (×2 +
-#     `-r` relink) → gecko.js パッケージ (rspack バンドル) のビルド。
-#   - `make chrome-assets` = chrome-demo が使う GRE リソースアーカイブ
-#     (public/chrome-assets.tar.zst) を objdir からステージング。
-#   - ulimit -s: wasm-opt / wasm-ld が ~250MB のモジュールでデフォルト 8MB
-#     スタックを食い潰して SIGSEGV するため、無制限に引き上げる (CI と同じ)。
-RUN mkdir -p "${MOZBUILD_STATE_PATH}" \
-    && bash -c 'ulimit -s unlimited || ulimit -s 524288 || true; \
-        make libxul RELEASE=${GECKO_RELEASE} \
-        && make chrome-assets RELEASE=${GECKO_RELEASE}'
+# emsdk を /opt/emsdk に事前導入してレイヤーキャッシュに乗せる (~2GB の再取得を回避)。
+# WasmFS の WISP ソケットパッチは builder 側で `make emsdk` により適用される。
+RUN git clone --depth 1 https://github.com/emscripten-core/emsdk.git "${EMSDK}" \
+    && "${EMSDK}/emsdk" install "${EMSDK_VERSION}" \
+    && "${EMSDK}/emsdk" activate "${EMSDK_VERSION}" \
+    && rm -rf "${EMSDK}/downloads"
 
 # ---------------------------------------------------------------------------
-# Stage 2: runtime — chrome-demo を Vite で配信 (WISP プロキシ同梱)
-# ビルド成果物 (gecko.js/dist + chrome-assets) だけを持ち込み、~数十 GB の
-# objdir / firefox ソース / emsdk はイメージに含めない。
+# Stage 2: builder — Gecko エンジン + gecko.js + chrome-demo 静的ビルド
+# ---------------------------------------------------------------------------
+FROM toolchain AS builder
+
+ARG REPO_URL=https://github.com/HeyPuter/firefox-wasm.git
+ARG REPO_REF=master
+# Gecko フォークを差し替える場合のみ指定 (空なら上流 Makefile のピン留めを使用)
+ARG FIREFOX_URL=
+ARG FIREFOX_REF=
+# "1" で最適化ビルド (wasm は zstd 圧縮)。空文字でデバッグビルド。
+ARG GECKO_RELEASE=1
+# "1" で ThinLTO 有効化 (RAM 64GB+ 環境向け、既定は OFF)
+ARG GECKO_LTO=
+# wasm-opt フラグ。上流既定の `-all -O4 -O3` (全パス 2 周) は RAM と時間を大きく
+# 消費するため、ここでは 1 周の `-all -O2` を既定にしている (Gecko 自体は mozconfig で
+# 既に -O2 コンパイル済み)。上流 CI 相当にする場合は `-all -O4 -O3` を指定する。
+ARG GECKO_WASMOPT_FLAGS="-all -O2"
+# "1" で wasm-opt を完全スキップ (開発・追従検証ビルドの大幅短縮に有効)
+ARG NO_WASM_OPT=
+# "1" で sccache を有効化 ("0" で無効化)
+ARG USE_SCCACHE=1
+ARG SCCACHE_CACHE_SIZE=40G
+# zstd 圧縮スレッド数 (空ならビルド時に nproc を自動使用。Ubuntu 24.04 の
+# zstd 1.5.5 には ZSTD_NBTHREADS=0 の不具合があるため明示数値を渡す)
+ARG ZSTD_NBTHREADS=
+# 日本語フォント (空文字でスキップ)。make chrome-assets が標準フォントとして
+# そのまま chrome-assets.tar.zst に取り込むため再パックの二度手間がない。
+ARG JP_FONT_URL="https://github.com/google/fonts/raw/main/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf"
+
+WORKDIR /build
+RUN git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" .
+
+# emsdk 本体 (/opt/emsdk) は導入済みのため、ここでは WasmFS の WISP パッチのみ適用
+RUN make emsdk
+
+# Gecko ソースの shallow clone + Rust std 依存クレートの vendor。
+# Cargo レジストリをキャッシュしておくと vendor-std-deps.py の再取得を省ける。
+RUN --mount=type=cache,id=firefox-wasm-cargo,target=/root/.cargo/registry \
+    bash -euo pipefail -c ' \
+      MAKE_ARGS=(); \
+      [ -n "${FIREFOX_URL}" ] && MAKE_ARGS+=(FIREFOX_URL="${FIREFOX_URL}"); \
+      [ -n "${FIREFOX_REF}" ] && MAKE_ARGS+=(FIREFOX_REF="${FIREFOX_REF}"); \
+      make firefox vendor "${MAKE_ARGS[@]}"'
+
+# 日本語フォントを Gecko の標準フォントディレクトリに配置しておくと、
+# 次の `make chrome-assets` が fonts/ と browser/fonts/ の両方に自動で同梱する。
+RUN if [ -n "${JP_FONT_URL}" ]; then \
+        curl -fsSL "${JP_FONT_URL}" \
+            -o firefox/toolkit/components/pdfjs/content/web/standard_fonts/NotoSansJP.ttf; \
+    fi
+
+# エンジン + gecko.js + chrome-assets + chrome-demo 静的ビルド本体。
+#   - sccache は BuildKit キャッシュマウント (/cache/sccache) を既定で使用する。
+#     R2/S3 等のリモートキャッシュを使う場合は `--secret id=sccache_env,src=...` で
+#     SCCACHE_BUCKET / SCCACHE_ENDPOINT / AWS_* 等を渡す (イメージ層には残らない)。
+#   - ulimit -s: wasm-opt / wasm-ld が ~250MB モジュールで既定 8MB スタックを
+#     食い潰して SIGSEGV するため無制限に引き上げる (CI と同じ)。
+#   - VITE_PUTER_BRANDING は設定せずビルドし、WISP 先を同一オリジン /wisp/ にする。
+RUN --mount=type=cache,id=firefox-wasm-sccache,target=/cache/sccache \
+    --mount=type=cache,id=firefox-wasm-pnpm,target=/root/.local/share/pnpm/store \
+    --mount=type=secret,id=sccache_env,required=false \
+    bash -euo pipefail -c ' \
+      mkdir -p "${MOZBUILD_STATE_PATH}" /cache/sccache; \
+      export GECKO_WASMOPT_FLAGS="${GECKO_WASMOPT_FLAGS}"; \
+      export NO_WASM_OPT="${NO_WASM_OPT}"; \
+      export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-$(nproc)}"; \
+      export npm_config_store_dir=/root/.local/share/pnpm/store; \
+      if [ "${USE_SCCACHE}" = "1" ]; then \
+        export SCCACHE_DIR=/cache/sccache; \
+        export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE}"; \
+        export SCCACHE_IDLE_TIMEOUT=0; \
+        export SCCACHE_IGNORE_SERVER_IO_ERROR=1; \
+        if [ -f /run/secrets/sccache_env ]; then \
+          set -a; . /run/secrets/sccache_env; set +a; \
+        fi; \
+        sccache --start-server || true; \
+        sccache --zero-stats || true; \
+      else \
+        rm -f /usr/bin/sccache; \
+      fi; \
+      cleanup() { \
+        if command -v sccache >/dev/null 2>&1; then \
+          sccache --show-stats || true; \
+          sccache --stop-server || true; \
+        fi; \
+      }; \
+      trap cleanup EXIT; \
+      ulimit -s unlimited || ulimit -s 524288 || true; \
+      MAKE_ARGS=(RELEASE="${GECKO_RELEASE}" LTO="${GECKO_LTO}"); \
+      [ -n "${FIREFOX_URL}" ] && MAKE_ARGS+=(FIREFOX_URL="${FIREFOX_URL}"); \
+      [ -n "${FIREFOX_REF}" ] && MAKE_ARGS+=(FIREFOX_REF="${FIREFOX_REF}"); \
+      make libxul "${MAKE_ARGS[@]}"; \
+      make chrome-assets "${MAKE_ARGS[@]}"; \
+      pnpm --filter chrome-demo build; \
+      test -f demo/chrome/dist/index.html; \
+      test -f demo/chrome/dist/gecko.wasm.zst || test -f demo/chrome/dist/gecko.wasm'
+
+# 後付けスクリプト3点をビルド済み dist に注入 (エンジンビルド層の後ろに置くことで、
+# スクリプト編集時はエンジン層がキャッシュヒットし数秒で再ビルドできる)
+COPY wisp-opts-guard.js ime-shim.js download-bridge.js demo/chrome/dist/
+RUN sed -i 's#</body>#  <script src="./wisp-opts-guard.js"></script>\n  <script src="./ime-shim.js"></script>\n  <script src="./download-bridge.js"></script>\n</body>#' demo/chrome/dist/index.html \
+    && grep -q 'ime-shim.js' demo/chrome/dist/index.html \
+    && grep -q 'wisp-opts-guard.js' demo/chrome/dist/index.html \
+    && grep -q 'download-bridge.js' demo/chrome/dist/index.html
+
+# 配信サーバー (server.mjs) の依存もツールチェーンのある builder 側でインストール
+COPY package.json /server/package.json
+RUN cd /server && npm install --omit=dev && npm cache clean --force
+
+# ---------------------------------------------------------------------------
+# Stage 3: artifacts — リリース互換 tarball のエクスポート専用ステージ
+#   例: docker build --target artifacts --output type=local,dest=./out \
+#         --build-arg ARTIFACT_TAG=v0.0.1-custom -f Dockerfile.source .
+#   通常の runtime ビルド時は BuildKit によりスキップされる。
+# ---------------------------------------------------------------------------
+FROM builder AS artifacts-packer
+
+ARG ARTIFACT_TAG=custom
+
+RUN set -e; \
+    mkdir -p /tmp/stage/gecko.js /out; \
+    cp -r /build/gecko.js/dist /build/gecko.js/package.json /tmp/stage/gecko.js/; \
+    cp /build/gecko.js/README.md /tmp/stage/gecko.js/ 2>/dev/null || true; \
+    tar -C /tmp/stage -czf "/out/gecko.js-${ARTIFACT_TAG}.tar.gz" gecko.js; \
+    tar -C /build/demo/chrome -czf "/out/chrome-demo-${ARTIFACT_TAG}.tar.gz" dist; \
+    ls -lh /out/
+
+FROM scratch AS artifacts
+COPY --from=artifacts-packer /out/ /
+
+# ---------------------------------------------------------------------------
+# Stage 4: runtime — COOP/COEP + WISP プロキシ付き Node サーバーで配信
+#   軽量 Dockerfile と完全同一のランタイム構成 (ポート 8080 / 非 root)。
+#   ビルド成果物 (dist/) だけを持ち込み、数十 GB の objdir / ソース / emsdk は含めない。
 # ---------------------------------------------------------------------------
 FROM node:22-slim AS runtime
 
-ARG PNPM_VERSION=9.12.0
-RUN npm install -g pnpm@${PNPM_VERSION}
-
 WORKDIR /app
 
-# pnpm ワークスペースの骨格
-COPY --from=builder /build/package.json /build/pnpm-lock.yaml /build/pnpm-workspace.yaml ./
+COPY package.json ./
+COPY --from=builder /server/node_modules ./node_modules
+COPY --from=builder /build/demo/chrome/dist ./dist
+COPY server.mjs ./
 
-# gecko.js パッケージ (配信されるのは dist/ の ESM バンドル + gecko.wasm[.zst])
-COPY --from=builder /build/gecko.js/package.json ./gecko.js/package.json
-COPY --from=builder /build/gecko.js/dist ./gecko.js/dist
+ENV PORT=8080
+EXPOSE 8080
 
-# chrome-demo (フル Firefox UI) — public/ にはビルド済み chrome-assets.tar.zst を含む
-COPY --from=builder /build/demo/chrome/package.json /build/demo/chrome/vite.config.ts /build/demo/chrome/index.html ./demo/chrome/
-COPY --from=builder /build/demo/chrome/src ./demo/chrome/src
-COPY --from=builder /build/demo/chrome/public ./demo/chrome/public
-
-# 後付けスクリプト3点 (日本語 IME シム + 不正 WISP URL ガード + ダウンロード
-# ブリッジ。詳細は各ファイル冒頭)。Vite dev サーバーは public/ をルート直下で
-# 配信するので、ソースの index.html に script タグを注入する。
-COPY wisp-opts-guard.js ime-shim.js download-bridge.js ./demo/chrome/public/
-RUN sed -i 's#</body>#  <script src="/wisp-opts-guard.js"></script>\n  <script src="/ime-shim.js"></script>\n  <script src="/download-bridge.js"></script>\n</body>#' demo/chrome/index.html \
-    && grep -q 'ime-shim.js' demo/chrome/index.html \
-    && grep -q 'wisp-opts-guard.js' demo/chrome/index.html \
-    && grep -q 'download-bridge.js' demo/chrome/index.html
-
-# embed-demo (最小の埋め込みデモ) — おまけで同梱。使う場合は CMD を差し替える
-COPY --from=builder /build/demo/embed/package.json /build/demo/embed/vite.config.ts /build/demo/embed/index.html ./demo/embed/
-COPY --from=builder /build/demo/embed/src ./demo/embed/src
-
-RUN pnpm install --frozen-lockfile
-
-EXPOSE 5173
-
-# Vite dev サーバー: COOP/COEP ヘッダ (SharedArrayBuffer に必須) と
-# /wisp の WISP プロキシは demo/chrome/vite.config.ts が面倒を見る。
-CMD ["pnpm", "--filter", "chrome-demo", "exec", "vite", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
+USER node
+CMD ["node", "server.mjs"]

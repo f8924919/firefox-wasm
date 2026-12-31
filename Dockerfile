@@ -18,7 +18,14 @@
 # ---------------------------------------------------------------------------
 FROM node:22-slim AS builder
 
-# リポジトリのタグとリリース成果物のバージョンを一致させること
+# リポジトリのタグとリリース成果物のバージョンを一致させること。
+# 自前ビルドした成果物 (Dockerfile.source --target artifacts で出力し GitHub Releases 等へ
+# 配置したもの) を使う場合は RELEASE_BASE_URL と RELEASE_TAG を差し替える。
+ARG REPO_URL=https://github.com/HeyPuter/firefox-wasm.git
+# 空なら RELEASE_TAG と同じタグを clone。自前ビルド成果物 (別タグ) を上流ソースと
+# 組み合わせる場合のみ REPO_REF=master などを明示する。
+ARG REPO_REF=
+ARG RELEASE_BASE_URL=https://github.com/HeyPuter/firefox-wasm/releases/download
 ARG RELEASE_TAG=v0.0.1
 ARG PNPM_VERSION=9.12.0
 # 追加する日本語フォント。同梱フォントは Liberation Sans (ラテン文字のみ) だけの
@@ -35,10 +42,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && npm install -g pnpm@${PNPM_VERSION}
 
 WORKDIR /src
-RUN git clone --depth 1 --branch ${RELEASE_TAG} https://github.com/HeyPuter/firefox-wasm.git .
+RUN git clone --depth 1 --branch "${REPO_REF:-${RELEASE_TAG}}" "${REPO_URL}" .
 
-ADD https://github.com/HeyPuter/firefox-wasm/releases/download/${RELEASE_TAG}/gecko.js-${RELEASE_TAG}.tar.gz /tmp/gecko.js.tar.gz
-ADD https://github.com/HeyPuter/firefox-wasm/releases/download/${RELEASE_TAG}/chrome-demo-${RELEASE_TAG}.tar.gz /tmp/chrome-demo.tar.gz
+ADD ${RELEASE_BASE_URL}/${RELEASE_TAG}/gecko.js-${RELEASE_TAG}.tar.gz /tmp/gecko.js.tar.gz
+ADD ${RELEASE_BASE_URL}/${RELEASE_TAG}/chrome-demo-${RELEASE_TAG}.tar.gz /tmp/chrome-demo.tar.gz
 
 ADD ${JP_FONT_URL} /tmp/NotoSansJP.ttf
 
@@ -58,7 +65,7 @@ RUN set -e; \
     tar -cf /tmp/ca-new.tar -C /tmp/stage .; \
     SIZE=$(stat -c%s /tmp/ca-new.tar); \
     printf '{"uncompressedSize":%s}\n' "$SIZE" > demo/chrome/public/chrome-assets.json; \
-    zstd -q -f -19 /tmp/ca-new.tar -o demo/chrome/public/chrome-assets.tar.zst; \
+    zstd -T0 -q -f -19 /tmp/ca-new.tar -o demo/chrome/public/chrome-assets.tar.zst; \
     rm -rf /tmp/gecko.js /tmp/dist /tmp/stage /tmp/ca.tar /tmp/ca-new.tar /tmp/*.tar.gz
 
 # VITE_PUTER_BRANDING を設定せずにビルドするのが肝

@@ -3,9 +3,17 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # 新しいリリースに更新する場合:
+      # 新しいリリース (または自前ビルドした Release 成果物) に更新する場合:
       # args:
-      #   CHROME_DEMO_URL: https://github.com/HeyPuter/firefox-wasm/releases/download/vX.Y.Z/chrome-demo-vX.Y.Z.tar.gz
+      #   RELEASE_TAG: vX.Y.Z
+      #   RELEASE_BASE_URL: https://github.com/<owner>/<repo>/releases/download
+      #   REPO_REF: master
+      #
+      # ソースからフルビルドする場合は dockerfile を Dockerfile.source に変更
+      # (ランタイムはポート 8080 / server.mjs で共通のため他設定の変更は不要):
+      # dockerfile: Dockerfile.source
+      # args:
+      #   GECKO_WASMOPT_FLAGS: "-all -O2"   # 検証時は NO_WASM_OPT: "1" も可
     container_name: firefox-wasm
     restart: unless-stopped
 
